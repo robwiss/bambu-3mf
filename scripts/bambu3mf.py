@@ -8,6 +8,7 @@
   bambu3mf.py selftest PROJECT.3mf... [--keep DIR] [--record]
   bambu3mf.py match-colours '#RRGGBB'... [--lines 'PLA Basic,PLA Matte'] [--template PROJECT.3mf] [--top N]
   bambu3mf.py update-catalog [--source DIR] [--ref REF] [--write] [--accept-format]
+  bambu3mf.py fetch-corpus DIR [--count N] [--min-version V | --any-version] [--since DATE] [--firefox [PROFILE]] [--dry-run]
 
 `build` never writes a project from scratch: it copies a 3MF that Bambu Studio itself saved (the template:
 printer, filament and process profiles, plate settings, thumbnails) and replaces only the geometry,
@@ -144,7 +145,8 @@ def version_warning(v, what):
     top = newest_tested()
     if v and top and v > top:
         return ("%s was saved by Bambu Studio %s, newer than the newest tested %s: run `bambu3mf.py selftest` on "
-                "projects saved by this version before trusting the output" % (what, version_str(v), version_str(top)))
+                "projects saved by this version before trusting the output (`bambu3mf.py fetch-corpus DIR` downloads "
+                "MakerWorld projects saved by it)" % (what, version_str(v), version_str(top)))
     return None
 
 
@@ -3080,6 +3082,19 @@ def update_catalog(source=None, ref="master", write=False, accept_format=False):
     origin = {"repo": BAMBU_REPO, "ref": ref, "sha": sha, "local_source": source,
               "fetched": datetime.date.today().isoformat()}
     print("Bambu Studio source: %s @ %s%s" % (source or BAMBU_REPO, ref, " (%s)" % sha[:12] if sha else ""))
+    try:
+        releases = bambu_releases()
+    except (OSError, ValueError) as e:
+        releases = []
+        print("Bambu Studio releases: could not read them from GitHub (%s)" % e)
+    if releases:
+        top = newest_tested()
+        newer = [r for r in releases if top and r[0] > top]
+        print("Bambu Studio releases: newest %s (%s%s); newest tested %s" % (
+            version_str(releases[0][0]), releases[0][1], ", beta" if releases[0][2] else "", version_str(top)))
+        if newer:
+            print("  %d release(s) newer than tested: pull MakerWorld projects saved by them with "
+                  "`bambu3mf.py fetch-corpus DIR`, then `selftest` them" % len(newer))
 
     new_opts = generate_options(src)
     old_opts = load_json(OPTIONS_PATH)["options"] if os.path.exists(OPTIONS_PATH) else {}
@@ -3152,6 +3167,260 @@ def update_catalog(source=None, ref="master", write=False, accept_format=False):
     return 0
 
 
+# ---------------------------------------------------------------- fetch-corpus
+MW_API = "https://makerworld.com/api/v1/"
+# Search terms that between them reach most of what the format model handles (multi-plate, painting, text/SVG
+# emboss, pauses, colour changes, modifiers, print-in-place, dual nozzle, many printers).
+CORPUS_KEYWORDS = ("multicolor", "articulated dragon", "print in place", "gridfinity", "lithophane", "vase mode",
+                   "fidget", "cosplay helmet", "planter", "desk organizer", "H2D dual nozzle", "multi plate",
+                   "magnet insert pause", "color change by layer", "fuzzy skin", "support painting", "modifier",
+                   "sign", "keychain", "board game insert", "puzzle", "lamp", "rc car", "H2S", "A1 mini",
+                   "miniature", "text emboss", "hinge box")
+
+
+def bambu_releases():
+    """[(version, publish date 'YYYY-MM-DD', prerelease)] of Bambu Studio's GitHub releases, newest first."""
+    from urllib.request import Request, urlopen
+    url = "https://api.github.com/repos/%s/releases?per_page=100" % BAMBU_REPO
+    data = json.loads(urlopen(Request(url, headers={"User-Agent": "bambu3mf"}), timeout=30).read())
+    out = [(parse_version(r.get("tag_name")), (r.get("published_at") or "")[:10], bool(r.get("prerelease")))
+           for r in data]
+    return sorted((r for r in out if r[0]), reverse=True)
+
+
+def mw_get(path, token=None):
+    """MakerWorld API call -> JSON. Error responses (403 'log in', ...) raise Fail with MakerWorld's message."""
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+    headers = {"User-Agent": "bambu3mf"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    try:
+        return json.loads(urlopen(Request(MW_API + path, headers=headers), timeout=30).read())
+    except HTTPError as e:
+        body = e.read().decode("utf-8", "replace")
+        try:
+            body = json.loads(body).get("error") or body
+        except ValueError:
+            pass
+        raise Fail("MakerWorld %s: HTTP %d %s" % (path.split("?")[0], e.code, body[:200]))
+
+
+def firefox_profiles():
+    import glob
+    roots = [os.path.expanduser("~/.mozilla/firefox"), os.path.expanduser("~/snap/firefox/common/.mozilla/firefox"),
+             os.path.expanduser("~/Library/Application Support/Firefox/Profiles")]
+    if os.environ.get("APPDATA"):
+        roots.append(os.path.join(os.environ["APPDATA"], "Mozilla", "Firefox", "Profiles"))
+    roots += glob.glob("/mnt/c/Users/*/AppData/Roaming/Mozilla/Firefox/Profiles")  # WSL
+    return [p for r in roots for p in glob.glob(os.path.join(r, "*")) if os.path.exists(os.path.join(p, "cookies.sqlite"))]
+
+
+def firefox_token(profile=None):
+    """MakerWorld login token (the `token` cookie) from Firefox, newest unexpired one over all profiles."""
+    import shutil
+    import sqlite3
+    import tempfile
+    import time
+    best = None
+    for p in [profile] if profile else firefox_profiles():
+        tmp = tempfile.mkdtemp(prefix="bambu3mf-ff-")  # Firefox locks the live database; read a copy
+        try:
+            for suffix in ("", "-wal", "-shm"):
+                if os.path.exists(os.path.join(p, "cookies.sqlite" + suffix)):
+                    shutil.copy(os.path.join(p, "cookies.sqlite" + suffix), tmp)
+            con = sqlite3.connect(os.path.join(tmp, "cookies.sqlite"))
+            try:
+                rows = con.execute("SELECT value, expiry FROM moz_cookies WHERE name = 'token' "
+                                   "AND host LIKE '%makerworld.com'").fetchall()
+            finally:
+                con.close()
+        except (OSError, sqlite3.Error):
+            rows = []
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        for value, expiry in rows:
+            expiry = expiry / 1000 if expiry > 1e11 else expiry  # newer Firefox stores milliseconds
+            if expiry > time.time() and (best is None or expiry > best[1]):
+                best = (value, expiry)
+    return best[0] if best else None
+
+
+def corpus_candidates(keywords, since, per_keyword):
+    """Instances of MakerWorld designs found by `keywords` (newest uploads first when `since` is given; then only
+    instances created on/after it), with the metadata the selection needs."""
+    import concurrent.futures as cf
+    import urllib.parse
+    designs = {}
+    for kw in keywords:
+        q = "search-service/select/design2?keyword=%s&offset=0&limit=%d%s" % (
+            urllib.parse.quote(kw), min(per_keyword, 50), "&orderBy=newUploads" if since else "")
+        for h in mw_get(q).get("hits") or []:
+            if not since or (h.get("createTime") or "")[:10] >= since:
+                designs.setdefault(h["id"], {"title": h.get("title") or "", "kw": kw})
+
+    def detail(did):
+        try:
+            d = mw_get("design-service/design/%d" % did)
+        except (Fail, OSError, ValueError):
+            return []
+        out = []
+        for inst in d.get("instances") or []:
+            ext = inst.get("extention")
+            if isinstance(ext, str):
+                try:
+                    ext = json.loads(ext)
+                except ValueError:
+                    ext = {}
+            mi = (ext or {}).get("modelInfo") or {}
+            comp = mi.get("compatibility") or {}
+            out.append({"design": did, "inst": inst["id"], "ititle": inst.get("title"),
+                        "printer": comp.get("devProductName"), "nozzle": comp.get("nozzleDiameter"),
+                        "plates": len(mi.get("plates") or []), "mats": inst.get("materialCnt") or 0,
+                        "size": (mi.get("f3mf") or {}).get("size") or 0, "downloads": inst.get("downloadCount") or 0,
+                        "created": (inst.get("createTime") or "")[:10], "mixed": bool(mi.get("hasFilamentMixed")),
+                        "title": designs[did]["title"], "kw": designs[did]["kw"],
+                        "url": "https://makerworld.com/en/models/%d" % did})
+        return out
+
+    with cf.ThreadPoolExecutor(6) as ex:
+        insts = [i for out in ex.map(detail, list(designs)) for i in out]
+    return [i for i in insts if not since or i["created"] >= since]
+
+
+def corpus_features(i):
+    p, m = i["plates"], i["mats"]
+    return {"printer:%s" % i["printer"], "nozzle:%s" % i["nozzle"], "kw:" + i["kw"], "mixed:%s" % i["mixed"],
+            "plates:" + ("1" if p <= 1 else "2-3" if p <= 3 else "4-9" if p <= 9 else "10+"),
+            "mats:" + ("1" if m <= 1 else "2-3" if m <= 3 else "4-6" if m <= 6 else "7+")}
+
+
+def write_manifest(path, entries):
+    tmp = path + ".tmp-write"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(entries, f, indent=1, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def fetch_corpus(out_dir, count=10, min_version=None, any_version=False, since=None, keywords=CORPUS_KEYWORDS,
+                 per_keyword=10, max_mb=80, firefox=None, dry_run=False):
+    """Download MakerWorld projects for `selftest` into out_dir and list them in its manifest.json. By default only
+    files saved by a Bambu Studio newer than the newest tested version are kept. Returns an exit code."""
+    import time
+    from urllib.request import Request, urlopen
+    top = newest_tested()
+    minv = parse_version(min_version) if min_version else None
+    if min_version and not minv:
+        raise Fail("--min-version %r is not a version like 02.10.00.50" % min_version)
+    if not any_version and not since:
+        try:
+            releases = bambu_releases()
+        except (OSError, ValueError) as e:
+            raise Fail("cannot read Bambu Studio releases from GitHub (%s); pass --since DATE" % e)
+        if not minv:
+            newer = [r for r in releases if top and r[0] > top]
+            if not newer:
+                print("no Bambu Studio release is newer than the newest tested %s (newest release %s); nothing to "
+                      "fetch. --any-version or --min-version fetch anyway."
+                      % (version_str(top), version_str(releases[0][0]) if releases else "unknown"))
+                return 0
+            minv = newer[-1][0]
+        published = [r[1] for r in releases if r[0] >= minv]
+        since = min(published) if published else None  # nothing can be saved by minv before its first release
+    print("fetching up to %d project(s) saved by Bambu Studio %s, uploaded since %s"
+          % (count, ">= " + version_str(minv) if minv else "any version", since or "any date"))
+
+    os.makedirs(out_dir, exist_ok=True)
+    man_path = os.path.join(out_dir, "manifest.json")
+    manifest = load_json(man_path) if os.path.exists(man_path) else []
+    have = {e.get("design") for e in manifest}
+    pool = [i for i in corpus_candidates(keywords, since, per_keyword)
+            if i["design"] not in have and 0 < i["size"] <= max_mb * 1e6]
+    print("%d candidate instance(s) from %d search term(s)" % (len(pool), len(keywords)))
+
+    token = None
+    if not dry_run:
+        token = os.environ.get("MAKERWORLD_TOKEN") or (firefox_token(firefox or None) if firefox is not None else None)
+        if not token:
+            raise Fail("MakerWorld only serves project files to logged-in users: log in to makerworld.com in a "
+                       "browser and set MAKERWORLD_TOKEN to its `token` cookie, or pass --firefox to read it from "
+                       "Firefox (%s)" % ("no unexpired token found" if firefox is not None else "not asked"))
+    n = max([int(m.group(1)) for e in manifest for m in [re.match(r"(\d+)_", e.get("file", ""))] if m], default=0)
+    covered, kept = set(), []
+    while len(kept) < count and pool:
+        best = max(pool, key=lambda i: (len(corpus_features(i) - covered), (i["plates"] + i["mats"]) * 0.01,
+                                        i["downloads"]))
+        pool.remove(best)
+        label = "%s %r [%s, %d plate(s), %d filament(s), %.1f MB]" % (
+            best["url"], best["title"][:60], best["printer"], best["plates"], best["mats"], best["size"] / 1e6)
+        if dry_run:
+            print("  would fetch " + label)
+            kept.append(best)
+            covered |= corpus_features(best)
+            pool = [i for i in pool if i["design"] != best["design"]]
+            continue
+        part = os.path.join(out_dir, ".fetch-%d.part" % best["inst"])
+        try:
+            link = mw_get("design-service/instance/%d/f3mf?type=download" % best["inst"], token)
+            if "url" not in link:
+                raise Fail(link.get("error") or "no download link")
+            with urlopen(Request(link["url"], headers={"User-Agent": "bambu3mf"}), timeout=300) as r, \
+                    open(part, "wb") as f:
+                while True:
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+            if not zipfile.is_zipfile(part):
+                raise Fail("not a 3MF (zip) file")
+            proj = Project(part)
+            ver = project_version(proj)
+            proj.zip.close()
+        except (Fail, OSError, ET.ParseError, KeyError) as e:
+            if os.path.exists(part):
+                os.remove(part)
+            if "log in" in str(e).lower():
+                raise Fail("MakerWorld refused the login token (expired?): %s" % e)
+            print("  skip %s: %s" % (label, e))
+            continue
+        finally:
+            time.sleep(1)  # be polite to MakerWorld
+        if minv and (ver is None or ver < minv):
+            os.remove(part)
+            print("  skip %s: saved by Bambu Studio %s" % (label, version_str(ver)))
+            continue
+        n += 1
+        name = "%02d_%s_%s.3mf" % (n, re.sub(r"\W+", "", best["printer"] or "x"),
+                                   re.sub(r"[^A-Za-z0-9._-]+", "_", best["title"])[:50].strip("_") or "model")
+        dest = os.path.join(out_dir, name)
+        os.replace(part, dest)
+        entry = dict(best, file=name, bambu_version=version_str(ver), fetched=time.strftime("%Y-%m-%d"))
+        proj = Project(dest)
+        try:
+            entry["holds"] = template_summary(proj)
+        except (Fail, ET.ParseError, KeyError, ValueError) as e:
+            entry["holds"] = ["unreadable by bambu3mf: %s" % e]
+        finally:
+            proj.zip.close()
+        manifest.append(entry)
+        write_manifest(man_path, manifest)
+        kept.append(dest)
+        covered |= corpus_features(best)
+        pool = [i for i in pool if i["design"] != best["design"]]
+        print("  fetched %s -> %s (Bambu Studio %s)%s" % (label, name, version_str(ver),
+                                                         "; " + "; ".join(entry["holds"]) if entry["holds"] else ""))
+    if dry_run:
+        return 0
+    print("%d project(s) fetched into %s (listed in manifest.json)" % (len(kept), out_dir))
+    if len(kept) < count:
+        print("fewer than %d: not enough uploads saved by that version yet (try again later, --per-keyword, "
+              "or --keyword)" % count)
+    if kept:
+        print("next: python3 %s selftest %s" % (os.path.abspath(__file__), " ".join(kept)))
+    return 0
+
+
 # ---------------------------------------------------------------- CLI
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -3189,6 +3458,21 @@ def main(argv=None):
     a.add_argument("--write", action="store_true", help="write the refreshed catalog (default: report only)")
     a.add_argument("--accept-format", action="store_true",
                    help="also accept changed format fingerprints (only after review and a passing selftest)")
+    a = sp.add_parser("fetch-corpus", help="download MakerWorld projects saved by a new Bambu Studio for selftest")
+    a.add_argument("out_dir", help="corpus folder; new files are numbered after the ones in its manifest.json")
+    a.add_argument("--count", type=int, default=10, help="projects to keep (default 10)")
+    v = a.add_mutually_exclusive_group()
+    v.add_argument("--min-version", help="keep files saved by this Bambu Studio version or newer "
+                                         "(default: the oldest release newer than the newest tested version)")
+    v.add_argument("--any-version", action="store_true", help="keep files saved by any version")
+    a.add_argument("--since", metavar="YYYY-MM-DD",
+                   help="only uploads from this date (default: the release date of the minimum version)")
+    a.add_argument("--keyword", action="append", help="search term (repeatable; default: a built-in feature list)")
+    a.add_argument("--per-keyword", type=int, default=10, help="designs looked at per search term (default 10, max 50)")
+    a.add_argument("--max-mb", type=float, default=80, help="skip project files larger than this (default 80)")
+    a.add_argument("--firefox", nargs="?", const="", metavar="PROFILE",
+                   help="read the MakerWorld login token from Firefox (default profile search; else $MAKERWORLD_TOKEN)")
+    a.add_argument("--dry-run", action="store_true", help="list what would be fetched; no login needed")
     args = ap.parse_args(argv)
     try:
         if args.cmd == "inspect":
@@ -3305,6 +3589,10 @@ def main(argv=None):
                     print("  dE00 %5.1f  Bambu %-12s %-20s %s  (code %s)" % (de, c["line"], c["name"], c["colours"][0], c["code"]))
         elif args.cmd == "update-catalog":
             return update_catalog(args.source, args.ref, args.write, args.accept_format)
+        elif args.cmd == "fetch-corpus":
+            return fetch_corpus(args.out_dir, args.count, args.min_version, args.any_version, args.since,
+                                tuple(args.keyword or CORPUS_KEYWORDS), args.per_keyword, args.max_mb, args.firefox,
+                                args.dry_run)
     except Fail as e:
         print("error: %s" % e, file=sys.stderr)
         return 2

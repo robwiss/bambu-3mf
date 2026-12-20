@@ -21,6 +21,7 @@ python3 scripts/bambu3mf.py verify   PROJECT.3mf             # exit 0 = no error
 python3 scripts/bambu3mf.py selftest PROJECT.3mf... [--keep DIR] [--record]   # check the skill against Bambu-saved files
 python3 scripts/bambu3mf.py match-colours '#RRGGBB'... [--lines 'PLA Basic,PLA Matte'] [--template T.3mf] [--top N]  # nearest Bambu spools
 python3 scripts/bambu3mf.py update-catalog [--write] [--accept-format]        # refresh from Bambu's source
+python3 scripts/bambu3mf.py fetch-corpus DIR [--count N] [--min-version V | --any-version] [--firefox] [--dry-run]  # test projects from MakerWorld
 python3 scripts/plate_check.py PROJECT.3mf --plate N [--slice] [--out DIR] [--json]   # likely print problems on a plate
 ```
 
@@ -342,10 +343,21 @@ rejected that the user's Bambu Studio offers:
    projects; it only reads them). It verifies them, checks the container version, plate keys and part types, then
    runs `extract --spec` and `build` and compares plates, positions (1e-3 mm), settings, filament slots and every
    carried item: painting per triangle, editable text/SVG emboss, brim ears in world space, layer data, cut data,
-   colour changes. Fix every FAIL. For broad coverage also run it on a corpus of Bambu-saved projects if one exists
-   (e.g. a folder of MakerWorld downloads with a `manifest.json` listing each file's source, printer and features).
-   A manifest entry with `adaptive_reference` makes `selftest` recompute Bambu's Adaptive profiles on that file and
-   compare them point by point, so it also checks the layer-height port.
+   colour changes. Fix every FAIL. For broad coverage, pull projects saved by the new version from MakerWorld:
+   `fetch-corpus DIR` (e.g. `~/bambu-3mf-corpus`) picks the oldest Bambu Studio release newer than the newest tested
+   version (GitHub releases), searches MakerWorld uploads since its release date for a built-in list of feature
+   terms, chooses instances that cover the most printers, plate counts, filament counts and features, downloads
+   them and keeps only files that version (or newer) saved. It appends each to `DIR/manifest.json` (source URL,
+   printer, plates, filaments, saving version, what the project holds) and prints the `selftest` command for the
+   new files. Run it on the whole corpus too (`selftest DIR/*.3mf`), so older versions stay covered. Downloading
+   needs a MakerWorld login: set `MAKERWORLD_TOKEN` to the `token` cookie of a logged-in makerworld.com session, or
+   pass `--firefox` to read it from Firefox. `--dry-run` lists the picks without logging in. Few uploads exist in
+   the first days after a release; fewer than `--count` files is normal then. The files are other people's
+   designs: keep them local, never commit or publish them.
+   A manifest entry with `adaptive_reference` (`{"objects": [N, ...], "quality": q}`, added by hand for a project
+   saved after pressing Bambu's Adaptive button on those objects) makes `selftest` recompute Bambu's Adaptive
+   profiles on that file and compare them point by point, so it also checks the layer-height port. MakerWorld
+   files cannot be used for this (their Adaptive settings are unknown), so keep one such project of your own.
 4. `update-catalog --write --accept-format`, then `selftest ... --record` to add the version to the tested list.
 
 `selftest` cannot see a change to the plate-grid spacing on its own. The round trip uses the same grid both ways,
