@@ -1,0 +1,31 @@
+name: Bambu Studio release check
+
+# Weekly: run update-catalog against Bambu Studio's source and open an issue when Bambu Studio has a release
+# newer than the newest version bambu3mf is tested on (one issue per release).
+on:
+  schedule:
+    - cron: "23 6 * * 1"  # Mondays 06:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+# GitHub's issue list lags a new issue by seconds; never let two runs overlap and both open one.
+concurrency:
+  group: release-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check releases, run update-catalog, open an issue if needed
+        run: python3 .github/release_check.py
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

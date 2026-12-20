@@ -2927,7 +2927,7 @@ def fetch_sources(source, ref):
     if not source:
         try:
             api = "https://api.github.com/repos/%s/commits/%s" % (BAMBU_REPO, ref)
-            sha = json.loads(urlopen(Request(api, headers={"User-Agent": "bambu3mf"}), timeout=30).read())["sha"]
+            sha = github_api(api)["sha"]
         except Exception:
             sha = None
     return out, sha
@@ -3178,11 +3178,19 @@ CORPUS_KEYWORDS = ("multicolor", "articulated dragon", "print in place", "gridfi
                    "miniature", "text emboss", "hinge box")
 
 
+def github_api(url):
+    """GET a GitHub API URL -> JSON; sends $GITHUB_TOKEN when set (the anonymous limit is 60 calls/hour per IP,
+    shared by every job on a CI runner's address)."""
+    from urllib.request import Request, urlopen
+    headers = {"User-Agent": "bambu3mf", "Accept": "application/vnd.github+json"}
+    if os.environ.get("GITHUB_TOKEN"):
+        headers["Authorization"] = "Bearer " + os.environ["GITHUB_TOKEN"]
+    return json.loads(urlopen(Request(url, headers=headers), timeout=30).read())
+
+
 def bambu_releases():
     """[(version, publish date 'YYYY-MM-DD', prerelease)] of Bambu Studio's GitHub releases, newest first."""
-    from urllib.request import Request, urlopen
-    url = "https://api.github.com/repos/%s/releases?per_page=100" % BAMBU_REPO
-    data = json.loads(urlopen(Request(url, headers={"User-Agent": "bambu3mf"}), timeout=30).read())
+    data = github_api("https://api.github.com/repos/%s/releases?per_page=100" % BAMBU_REPO)
     out = [(parse_version(r.get("tag_name")), (r.get("published_at") or "")[:10], bool(r.get("prerelease")))
            for r in data]
     return sorted((r for r in out if r[0]), reverse=True)

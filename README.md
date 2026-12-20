@@ -70,6 +70,11 @@ selection.
 
 The corpus is not part of this repository: the files are other people's designs, so keep them local.
 
+A weekly GitHub Action (`.github/workflows/release-check.yml`, also runnable by hand from the Actions tab) runs
+`update-catalog` and opens an issue when Bambu Studio has a release newer than the newest tested version, with
+the report and these steps as a checklist. Each release gets one issue. GitHub pauses scheduled workflows after
+60 days without commits to the repository; re-enable it from the Actions tab.
+
 ## License
 
 AGPL-3.0 (see `LICENSE`). The variable-layer-height code in `scripts/bambu3mf.py` is a port of Bambu Studio's
