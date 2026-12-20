@@ -1,5 +1,7 @@
 # bambu-3mf
 
+[![selftest](https://github.com/robwiss/bambu-3mf/actions/workflows/selftest.yml/badge.svg?branch=main)](https://github.com/robwiss/bambu-3mf/actions/workflows/selftest.yml)
+
 An agent skill (and plain command-line tools) for building, editing, inspecting, verifying and extracting
 **Bambu Studio project `.3mf` files** without losing slicer settings.
 
