@@ -1,0 +1,32 @@
+name: selftest
+
+# Round-trip check (verify, extract --spec, build, compare) on the redistributable Bambu-saved projects in
+# tests/fixtures, on the oldest supported and a current Python.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04  # newest runner image that still has Python 3.8
+            python: "3.8"
+          - os: ubuntu-latest
+            python: "3.13"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Compile
+        run: python -m py_compile scripts/bambu3mf.py scripts/plate_check.py .github/release_check.py
+      - name: selftest
+        run: python scripts/bambu3mf.py selftest tests/fixtures/*.3mf

@@ -19,6 +19,7 @@ colour changes are carried over, and every build is verified before it is writte
 | `scripts/bambu_options.json` | Setting types, allowed values and groups, generated from Bambu Studio's source |
 | `scripts/bambu_format.json` | Format constants, loader keys, tested versions and fingerprints of the Bambu code the script depends on |
 | `scripts/bambu_filament_colours.json` | Official Bambu spool colours (for `match_filaments`) |
+| `tests/fixtures/` | Small Bambu-saved calibration projects from Bambu Studio's repo, round-tripped by CI |
 
 ## Install
 
@@ -69,6 +70,9 @@ picks without logging in; `--min-version`, `--any-version`, `--since`, `--keywor
 selection.
 
 The corpus is not part of this repository: the files are other people's designs, so keep them local.
+
+CI (`.github/workflows/selftest.yml`) runs `selftest` on `tests/fixtures/*.3mf` on every push and pull request,
+with Python 3.8 and 3.13.
 
 A weekly GitHub Action (`.github/workflows/release-check.yml`, also runnable by hand from the Actions tab) runs
 `update-catalog` and opens an issue when Bambu Studio has a release newer than the newest tested version, with
